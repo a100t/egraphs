@@ -19,7 +19,7 @@ pub enum Tok {
     Sym(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Sym(String),
     Tag(String),
@@ -29,11 +29,12 @@ pub enum Expr {
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Eq(Vec<Expr>),
-    Arrow(Box<Expr>, Vec<(Tok, Expr)>),
+    RawArrow(Box<Expr>, Vec<(Tok, Expr)>),
+    Arrow(Vec<(Expr, Expr)>),
     Cascade(Box<Expr>, Box<Expr>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Import(String),
     Extract(Expr),
@@ -166,7 +167,7 @@ fn parse_arrow(t: &[Tok], p: &mut usize) -> Result<Expr, String> {
     Ok(if steps.is_empty() {
         first
     } else {
-        Expr::Arrow(Box::new(first), steps)
+        Expr::RawArrow(Box::new(first), steps)
     })
 }
 
@@ -223,4 +224,101 @@ fn parse_list(t: &[Tok], p: &mut usize, end: &Tok) -> Result<Vec<Expr>, String> 
     }
     *p += 1;
     Ok(xs)
+}
+
+pub fn normalize(items: Vec<Item>) -> Vec<Item> {
+    items
+        .into_iter()
+        .map(|item| match item {
+            Item::Import(_) => item,
+            Item::Extract(expr) => Item::Extract(normalize_expr(expr)),
+            Item::Form(expr) => Item::Form(normalize_expr(expr)),
+        })
+        .collect()
+}
+
+fn normalize_expr(expr: Expr) -> Expr {
+    let list = |xs: Vec<Expr>| xs.into_iter().map(normalize_expr).collect();
+    match expr {
+        Expr::Call(xs) => Expr::Call(list(xs)),
+        Expr::And(xs) => Expr::And(list(xs)),
+        Expr::Or(xs) => Expr::Or(list(xs)),
+        Expr::Eq(xs) => Expr::Eq(list(xs)),
+        Expr::RawArrow(first, steps) => normalize_arrow(*first, steps),
+        Expr::Arrow(rules) => Expr::Arrow(
+            rules
+                .into_iter()
+                .map(|(lhs, rhs)| (normalize_expr(lhs), normalize_expr(rhs)))
+                .collect(),
+        ),
+        Expr::Cascade(lhs, rhs) => Expr::Cascade(
+            Box::new(normalize_expr(*lhs)),
+            Box::new(normalize_expr(*rhs)),
+        ),
+        atom => atom,
+    }
+}
+
+fn normalize_arrow(first: Expr, mut steps: Vec<(Tok, Expr)>) -> Expr {
+    let mut rules = Vec::with_capacity(steps.len());
+    let mut push = |lhs: Expr, op, rhs: Expr| match op {
+        Tok::Right => rules.push((lhs, rhs)),
+        Tok::Left => rules.push((rhs, lhs)),
+        Tok::Bi => {
+            rules.push((lhs.clone(), rhs.clone()));
+            rules.push((rhs, lhs));
+        }
+        _ => unreachable!("expected an arrow token"),
+    };
+
+    let mut lhs = normalize_expr(first);
+    // Only intermediate operands are shared by two adjacent steps.
+    let Some((last_op, last)) = steps.pop() else {
+        return lhs;
+    };
+    for (op, rhs) in steps {
+        let rhs = normalize_expr(rhs);
+        push(lhs, op, rhs.clone());
+        lhs = rhs;
+    }
+    push(lhs, last_op, normalize_expr(last));
+    Expr::Arrow(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Expr::{And, Arrow, Cascade, Int, Or};
+
+    fn parsed(src: &str) -> Vec<Item> {
+        parse(&lex(src).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mixed_chain_uses_adjacent_operands_in_source_order() {
+        let items = parsed("1 <- 2 <-> 3 -> 4");
+        assert!(matches!(items.as_slice(), [Item::Form(Expr::RawArrow(..))]));
+        assert_eq!(
+            normalize(items),
+            [Item::Form(Arrow(vec![
+                (Int(2), Int(1)),
+                (Int(2), Int(3)),
+                (Int(3), Int(2)),
+                (Int(3), Int(4)),
+            ]))]
+        );
+    }
+
+    #[test]
+    fn cascade_keeps_each_chain_in_its_original_group() {
+        let lhs = Or(vec![
+            Arrow(vec![(Int(2), Int(1)), (Int(2), Int(3))]),
+            Int(4),
+        ]);
+        let rhs = And(vec![Arrow(vec![(Int(5), Int(6)), (Int(6), Int(5))])]);
+        assert_eq!(
+            normalize(parsed("{1 <- 2 -> 3, 4} => [5 <-> 6]")),
+            [Item::Form(Cascade(Box::new(lhs), Box::new(rhs)))]
+        );
+    }
 }

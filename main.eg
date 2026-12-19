@@ -12,5 +12,9 @@
 } => [1 -> (!= x 0)]
   => [:test -> :true]
 
+(length :nil) -> 0
+(length (cons x xs)) -> (+ 1 (length xs))
+
 extract :root
+
 

@@ -1,6 +1,6 @@
 pub mod dsl;
 
-use dsl::{Item, lex, parse};
+use dsl::{Item, lex, normalize, parse};
 use std::fs;
 use std::io::{self, IsTerminal};
 
@@ -18,7 +18,7 @@ fn main() -> Result<(), String> {
     };
 
     let toks = lex(&src)?;
-    let items = parse(&toks)?;
+    let items = normalize(parse(&toks)?);
 
     for item in items {
         match item {
